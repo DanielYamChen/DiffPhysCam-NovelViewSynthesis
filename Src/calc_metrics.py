@@ -14,6 +14,7 @@ import os
 import numpy as np
 import torch
 import argparse
+from scipy import stats
 
 ############################
 ######## Parameters ########
@@ -45,11 +46,18 @@ if (scene[:9] == "RealScene"):
     test_json_path = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene}/trnsfrms_and_configs_test_wo_ground.json"
 elif (scene[:8] == "SimScene"):
     test_json_path = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene}/trnsfrms_and_configs_test.json"
+elif (scene[:12] == "SimRealScene"):
+    test_json_path = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene[3:]}/trnsfrms_and_configs_test_wo_ground.json"
 
-gt_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene}/imgs_wo_ground/"  
+if (scene[:12] == "SimRealScene"):
+    gt_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene[3:]}/imgs_wo_ground/"
+else:    
+    gt_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene}/imgs_wo_ground/"
 
 if ((scene[:9] == "RealScene") and (cond in ["full", "wo_expsr"])):
     synth_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Output/{scene}_{cond}_defocus_{defocus_type}/validate/"
+elif (scene[:12] == "SimRealScene"):
+    synth_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene}/test_imgs_wo_ground/"
 else:
     synth_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Output/{scene}_{cond}/validate/"
 
@@ -80,7 +88,12 @@ for img_idx in range(num_test_imgs):
         continue
     
     else:
-        synth_img = cv2.imread(os.path.join(synth_imgs_dir, f"val_opt_{str(img_idx).zfill(6)}.png"), cv2.IMREAD_UNCHANGED)
+        if (scene[:12] == "SimRealScene"):
+            synth_img_name = img_name
+        else:
+            synth_img_name = f"val_opt_{str(img_idx).zfill(6)}.png"
+        
+        synth_img = cv2.imread(os.path.join(synth_imgs_dir, synth_img_name), cv2.IMREAD_UNCHANGED)
         synth_img = cv2.cvtColor(synth_img, cv2.COLOR_BGRA2RGBA)
         synth_img = synth_img.astype(float) / np.iinfo(synth_img.dtype).max
         non_effect_px = synth_img[:, :, 3] < 0.9
@@ -116,18 +129,47 @@ for img_idx in range(num_test_imgs):
         LPIPSs.append(lpips_value)
         
         ### Print log ###
-        if ((img_idx + 1) % 20 == 0):
+        if ((img_idx + 1) % 100 == 0):
             print(f"Img [{img_idx + 1}/{num_test_imgs}] addressed")
     
-print(f"MSE: {np.mean(MSEs):.6f}")
-print(f"PSNR: {np.mean(PSNRs):.6f}")
-print(f"SSIM: {np.mean(SSIMs):.6f}")
-print(f"LPIPS: {np.mean(LPIPSs):.8f}")
+def mean_ci_95(values):
+    """Two-sided 95% Student-t CI of the per-image arithmetic mean.
+
+    Returns (mean, half_width, lower, upper, n, sample_std).
+    Images are assumed to be independent observations for this interval.
+    Non-finite values are not silently discarded.
+    """
+    data = np.asarray(values, dtype=np.float64)
+    n = data.size
+
+    if n == 0:
+        return (np.nan,) * 4 + (0, np.nan)
+
+    mean = float(np.mean(data))
+    if n < 2 or not np.all(np.isfinite(data)):
+        return mean, np.nan, np.nan, np.nan, n, np.nan
+
+    sample_std = float(np.std(data, ddof=1))
+    half_width = float(stats.t.ppf(0.975, df=n - 1) * sample_std / np.sqrt(n))
+    return mean, half_width, mean - half_width, mean + half_width, n, sample_std
+
+
+def print_metric_summary(name, values, precision=6):
+    mean, half_width, lower, upper, n, sample_std = mean_ci_95(values)
+    fmt = f".{precision}f"
+    print(f"{name}: {mean:{fmt}}")
+    # print(f"  n = {n}, sample STD = {sample_std:{fmt}}")
+    # print(f"  95% CI = [{lower:{fmt}}, {upper:{fmt}}]")
+    print(
+        f"  95% CI half-width = {half_width:{fmt}} "
+        # f"(full width = {2 * half_width:{fmt}})"
+    )
+    if n < 2 or not np.all(np.isfinite(values)):
+        print("  WARNING: CI unavailable (fewer than 2 observations or non-finite values).")
+
+
+# print_metric_summary("MSE", MSEs, precision=3)
+print_metric_summary("PSNR", PSNRs, precision=3)
+print_metric_summary("SSIM", SSIMs, precision=3)
+print_metric_summary("LPIPS", LPIPSs, precision=4)
 print()
-
-
-
-
-
-    
-    
