@@ -94,6 +94,12 @@ for img_idx in range(num_test_imgs):
             synth_img_name = f"val_opt_{str(img_idx).zfill(6)}.png"
         
         synth_img = cv2.imread(os.path.join(synth_imgs_dir, synth_img_name), cv2.IMREAD_UNCHANGED)
+        if (scene[:12] == "SimRealScene"):
+            synth_img_name = img_name
+        else:
+            synth_img_name = f"val_opt_{str(img_idx).zfill(6)}.png"
+        
+        synth_img = cv2.imread(os.path.join(synth_imgs_dir, synth_img_name), cv2.IMREAD_UNCHANGED)
         synth_img = cv2.cvtColor(synth_img, cv2.COLOR_BGRA2RGBA)
         synth_img = synth_img.astype(float) / np.iinfo(synth_img.dtype).max
         non_effect_px = synth_img[:, :, 3] < 0.9
@@ -133,38 +139,58 @@ for img_idx in range(num_test_imgs):
             print(f"Img [{img_idx + 1}/{num_test_imgs}] addressed")
     
 def mean_ci_95(values):
-    """Two-sided 95% Student-t CI of the per-image arithmetic mean.
-
-    Returns (mean, half_width, lower, upper, n, sample_std).
-    Images are assumed to be independent observations for this interval.
-    Non-finite values are not silently discarded.
     """
-    data = np.asarray(values, dtype=np.float64)
-    n = data.size
+    Two-sided 95-percent Student-t CI of the per-image arithmetic mean. Images are assumed to be independent observations for this interval.
+    Non-finite values are not silently discarded.
 
-    if n == 0:
+    Parameters
+    ----------
+    values : array-like
+        Values to compute the mean and CI for.
+
+    Returns
+    -------
+    mean : float
+        Arithmetic mean of the values.
+    half_width : float
+        Half-width of the 95-percent Student-t CI.
+    lower : float
+        Lower bound of the 95-percent Student-t CI.
+    upper : float
+        Upper bound of the 95-percent Student-t CI.
+    n : int
+        Number of observations.
+    sample_std : float
+        Sample standard deviation of the values.
+    """
+    
+    data = np.asarray(values, dtype=np.float64)
+    num_data = data.size
+
+    if num_data == 0:
         return (np.nan,) * 4 + (0, np.nan)
 
     mean = float(np.mean(data))
-    if n < 2 or not np.all(np.isfinite(data)):
-        return mean, np.nan, np.nan, np.nan, n, np.nan
+    if num_data < 2 or not np.all(np.isfinite(data)):
+        return mean, np.nan, np.nan, np.nan, num_data, np.nan
 
     sample_std = float(np.std(data, ddof=1))
-    half_width = float(stats.t.ppf(0.975, df=n - 1) * sample_std / np.sqrt(n))
-    return mean, half_width, mean - half_width, mean + half_width, n, sample_std
+    half_width = float(stats.t.ppf(0.975, df=num_data - 1) * sample_std / np.sqrt(num_data))
+    
+    return mean, half_width, mean - half_width, mean + half_width, num_data, sample_std
 
 
 def print_metric_summary(name, values, precision=6):
-    mean, half_width, lower, upper, n, sample_std = mean_ci_95(values)
+    mean, half_width, lower, upper, num_data, sample_std = mean_ci_95(values)
     fmt = f".{precision}f"
     print(f"{name}: {mean:{fmt}}")
-    # print(f"  n = {n}, sample STD = {sample_std:{fmt}}")
+    # print(f"  n = {num_data}, sample STD = {sample_std:{fmt}}")
     # print(f"  95% CI = [{lower:{fmt}}, {upper:{fmt}}]")
     print(
         f"  95% CI half-width = {half_width:{fmt}} "
         # f"(full width = {2 * half_width:{fmt}})"
     )
-    if n < 2 or not np.all(np.isfinite(values)):
+    if num_data < 2 or not np.all(np.isfinite(values)):
         print("  WARNING: CI unavailable (fewer than 2 observations or non-finite values).")
 
 
