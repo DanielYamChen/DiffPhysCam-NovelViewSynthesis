@@ -15,11 +15,18 @@ SSIM and LPIPS are computed on the full frame, on the same RGB images as PSNR: b
 outside the same Omega. (The original submission set each image's background from its own alpha < 0.9; for the
 mostly binary alpha of these data the two give identical images.)
 
-The 95% CI of each mean is printed twice: treating images as independent, and grouping images by camera pose
-(pose = identical camera-to-world matrix in the transforms JSON, rounded to 1e-6), with a t-interval over the
-pose means (df = P - 1).
+The 95% CI of each mean (the mean of the per-image values) is printed twice:
+  1. images independent: Student-t, SE = s / sqrt(n), df = n - 1
+  2. pose-clustered: cluster-robust SE with the images grouped by camera pose (P poses),
+       SE = (1 / n) * sqrt( P / (P - 1) * sum_g ( sum_{k in g} (x_k - mean) )^2 ),  half-width = t_{0.975, P-1} * SE
+     The center is the same mean of the per-image values; only the half-width accounts for images of one pose being
+     correlated. With equal numbers of images per pose this equals a t-interval over the pose means.
+A pose is the nominal viewpoint (polar, azi) from the image name
+"sun_<s>_polar_<p>_azi_<a>_U_<focus>_t_<time>.png": images at one camera position, which differ only in exposure,
+focus or sun azimuth, are grouped together. (In the real scenes such images can have slightly different estimated
+camera-to-world matrices, because they were captured in separate sessions.)
 
-A per-image CSV (scene, configuration, image name, pose ID, PSNR, SSIM, LPIPS, |Omega|) is written for the paired
+A per-image CSV (scene, configuration, image name, viewpoint, pose ID, PSNR, SSIM, LPIPS, |Omega|) is written for the paired
 comparisons in paired_metrics.py.
 
 @author: Bo-Hsun Chen
@@ -110,10 +117,13 @@ with open(test_json_path) as json_file:
 
 num_test_imgs = len(test_json["frames"])
 
-## Pose ID: group identical camera-to-world matrices (rounded to 1e-6), numbered by first appearance
+## Pose ID: nominal viewpoint (polar, azi) from the image name, numbered by first appearance
 pose_ids = dict()
-def get_pose_id(trnsfrm):
-    key = tuple(np.round(np.asarray(trnsfrm, dtype=np.float64), 6).reshape(-1))
+def get_viewpoint(img_name):
+    return "_".join(img_name.split('_')[2:6]) # sun_<s>_polar_<p>_azi_<a>_... -> polar_<p>_azi_<a>
+
+def get_pose_id(img_name):
+    key = get_viewpoint(img_name)
     if key not in pose_ids:
         pose_ids[key] = len(pose_ids)
     return pose_ids[key]
@@ -181,7 +191,7 @@ for img_idx in range(num_test_imgs):
 
         rows.append({
             "scene": scene, "configuration": config, "img_idx": img_idx, "img_name": img_name,
-            "pose_id": get_pose_id(frame["trnsfrm"]), "num_omega_px": num_omega,
+            "viewpoint": get_viewpoint(img_name), "pose_id": get_pose_id(img_name), "num_omega_px": num_omega,
             "MSE": mse, "PSNR": psnr_value, "SSIM": ssim_value, "LPIPS": lpips_value,
         })
 
@@ -207,21 +217,34 @@ def t_ci_95(values):
     return mean, half_width, num_data
 
 
-def pose_means(values, poses):
-    """Average `values` within each camera pose."""
-    values = np.asarray(values, dtype=np.float64)
-    poses = np.asarray(poses)
-    return np.array([np.mean(values[poses == p]) for p in np.unique(poses)])
+def cluster_robust_ci_95(values, groups):
+    """
+    Two-sided 95-percent CI of the arithmetic mean of `values`, with a cluster-robust standard error over `groups`:
+    SE = (1 / n) * sqrt( G / (G - 1) * sum_g ( sum_{k in g} (x_k - mean) )^2 ), half_width = t_{0.975, G-1} * SE.
+
+    Returns mean, half_width, G. half_width is NaN when G < 2 or a value is not finite.
+    """
+    data = np.asarray(values, dtype=np.float64)
+    groups = np.asarray(groups)
+    unique_groups = np.unique(groups)
+    num_groups = unique_groups.size
+    mean = float(np.mean(data)) if data.size > 0 else np.nan
+    if num_groups < 2 or not np.all(np.isfinite(data)):
+        return mean, np.nan, num_groups
+    group_sums = np.array([np.sum(data[groups == g] - mean) for g in unique_groups])
+    se = np.sqrt(num_groups / (num_groups - 1) * np.sum(group_sums ** 2)) / data.size
+    half_width = float(stats.t.ppf(0.975, df=num_groups - 1) * se)
+    return mean, half_width, num_groups
 
 
 def print_metric_summary(name, values, poses, precision=6):
     fmt = f".{precision}f"
     mean, half_width, num_data = t_ci_95(values)
-    pose_mean, pose_half_width, num_poses = t_ci_95(pose_means(values, poses))
+    _, pose_half_width, num_poses = cluster_robust_ci_95(values, poses)
     print(f"{name}: {mean:{fmt}}  (mean of per-image values, n = {num_data} images)")
     print(f"  95% CI half-width, images independent: {half_width:{fmt}} (df = {num_data - 1})")
-    print(f"  95% CI half-width, pose-clustered:     {pose_half_width:{fmt}} (df = {num_poses - 1}, P = {num_poses} poses; "
-          f"mean of pose means = {pose_mean:{fmt}})")
+    print(f"  95% CI half-width, pose-clustered:     {pose_half_width:{fmt}} "
+          f"(cluster-robust SE, df = {num_poses - 1}, P = {num_poses} poses)")
     if not np.all(np.isfinite(values)):
         print("  WARNING: CI unavailable (non-finite values).")
 
@@ -241,6 +264,6 @@ print(f"mask Omega (PSNR, SSIM, LPIPS): {args.omega}, alpha threshold = {alpha_t
 print(f"per-image CSV: {os.path.abspath(csv_path)}")
 print()
 print_metric_summary("PSNR", [row["PSNR"] for row in rows], poses, precision=3)
-print_metric_summary("SSIM", [row["SSIM"] for row in rows], poses, precision=3)
+print_metric_summary("SSIM", [row["SSIM"] for row in rows], poses, precision=4)
 print_metric_summary("LPIPS", [row["LPIPS"] for row in rows], poses, precision=4)
 print()

@@ -6,10 +6,15 @@ Paired comparisons between configurations, from the per-image CSVs written by ca
 Every configuration is scored on the same test images, so a difference between two configurations is judged from
 the per-image difference d_k = m_A,k - m_B,k on the same image, not by comparing two separate CI half-widths.
 
-For each contrast A - B and each metric (PSNR, SSIM, LPIPS) the 95% CI of the mean difference is computed twice:
+For each contrast A - B and each metric (PSNR, SSIM, LPIPS) the 95% CI of the mean difference mean(d) over the n
+images is computed twice:
   1. images independent: t-interval over the n per-image differences (df = n - 1)
-  2. pose-clustered: d is averaged within each camera pose, then a t-interval over the P pose means (df = P - 1);
-     optionally (--n_boot > 0) also a cluster bootstrap over poses (percentile interval)
+  2. pose-clustered: cluster-robust SE with the images grouped by camera pose (pose ID from calc_metrics.py: the
+     nominal viewpoint (polar, azi) from the image name), P poses,
+       SE = (1 / n) * sqrt( P / (P - 1) * sum_g ( sum_{k in g} (d_k - mean(d)) )^2 ),  half-width = t_{0.975, P-1} * SE;
+     optionally (--n_boot > 0) also a cluster bootstrap: the P poses are resampled with replacement, all images of a
+     drawn pose are kept, and mean(d) over the drawn images is recomputed (percentile interval)
+Both CIs are centered on the same mean(d) over the images.
 
 Default contrasts:
   full - wo_defocus, full - wo_camera (NVDiffRecMC), wo_defocus - wo_camera (the exposure layers alone),
@@ -69,6 +74,18 @@ def load_csv(config):
     return {row["img_name"]: row for row in rows}
 
 
+def cluster_robust_ci_95(values, groups):
+    data = np.asarray(values, dtype=np.float64)
+    unique_groups = np.unique(groups)
+    G = unique_groups.size
+    mean = float(np.mean(data))
+    if G < 2:
+        return mean, np.nan, G
+    group_sums = np.array([np.sum(data[groups == g] - mean) for g in unique_groups])
+    se = np.sqrt(G / (G - 1) * np.sum(group_sums ** 2)) / data.size
+    return mean, float(stats.t.ppf(0.975, df=G - 1) * se), G
+
+
 def t_ci_95(values):
     data = np.asarray(values, dtype=np.float64)
     n = data.size
@@ -95,19 +112,22 @@ for A, B in contrasts:
             print(f"  {metric}: non-finite differences, skipped")
             continue
         mean, half, n = t_ci_95(d)
-        d_pose = np.array([np.mean(d[poses == p]) for p in unique_poses])
-        pose_mean, pose_half, P = t_ci_95(d_pose)
+        _, pose_half, P = cluster_robust_ci_95(d, poses)
 
         line = (f"  {metric:<6} mean d = {mean:+.4f}; images indep.: [{mean - half:+.4f}, {mean + half:+.4f}]; "
-                f"pose-clustered t: mean {pose_mean:+.4f} [{pose_mean - pose_half:+.4f}, {pose_mean + pose_half:+.4f}]")
+                f"pose-clustered (cluster-robust): [{mean - pose_half:+.4f}, {mean + pose_half:+.4f}]")
         result = {
             "scene": scene, "A": A, "B": B, "metric": metric, "n_images": n, "n_poses": P,
             "mean_d": mean, "ci_indep_lo": mean - half, "ci_indep_hi": mean + half,
-            "pose_mean_d": pose_mean, "ci_pose_t_lo": pose_mean - pose_half, "ci_pose_t_hi": pose_mean + pose_half,
+            "ci_pose_cr_lo": mean - pose_half, "ci_pose_cr_hi": mean + pose_half,
             "frac_images_A_greater": float(np.mean(d > 0)),
         }
         if (args.n_boot > 0):
-            boot = np.mean(rng.choice(d_pose, size=(args.n_boot, P), replace=True), axis=1)
+            ## cluster bootstrap: resample poses, keep all images of each drawn pose, mean over the drawn images
+            pose_sums = np.array([np.sum(d[poses == p]) for p in unique_poses])
+            pose_counts = np.array([np.sum(poses == p) for p in unique_poses])
+            draws = rng.integers(0, P, size=(args.n_boot, P))
+            boot = pose_sums[draws].sum(axis=1) / pose_counts[draws].sum(axis=1)
             lo, hi = np.percentile(boot, [2.5, 97.5])
             line += f"; pose bootstrap: [{lo:+.4f}, {hi:+.4f}]"
             result.update({"ci_pose_boot_lo": lo, "ci_pose_boot_hi": hi})
