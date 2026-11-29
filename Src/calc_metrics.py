@@ -3,12 +3,32 @@
 """
 Calculate PSNR, SSIM, and LPIPS metrics
 
+PSNR follows Eq. 11 of the paper:
+  1. both alpha channels are binarized with ONE threshold tau (--alpha_thresh, default 0.5)
+  2. one evaluation mask Omega per image pair (--omega): the union of the predicted and the ground-truth
+     foregrounds (default), or the ground-truth foreground only
+  3. RGB is set to zero outside Omega in BOTH images and the alpha channel is dropped
+  4. MSE = sum_{(i,j) in Omega} sum_{c in {R,G,B}} (y_ijc - y^_ijc)^2 / (3 |Omega|),  PSNR = -10 log10(MSE), peak = 1
+  5. the reported value is the mean of the per-image PSNR over the test set
+
+SSIM and LPIPS are computed on the full frame, on the same RGB images as PSNR: both images are set to zero
+outside the same Omega. (The original submission set each image's background from its own alpha < 0.9; for the
+mostly binary alpha of these data the two give identical images.)
+
+The 95% CI of each mean is printed twice: treating images as independent, and grouping images by camera pose
+(pose = identical camera-to-world matrix in the transforms JSON, rounded to 1e-6), with a t-interval over the
+pose means (df = P - 1).
+
+A per-image CSV (scene, configuration, image name, pose ID, PSNR, SSIM, LPIPS, |Omega|) is written for the paired
+comparisons in paired_metrics.py.
+
 @author: Bo-Hsun Chen
 """
 
 from skimage.metrics import structural_similarity as ssim
 import lpips
 import json
+import csv
 import cv2
 import os
 import numpy as np
@@ -22,7 +42,7 @@ from scipy import stats
 
 #### Parse arguments ####
 
-parser = argparse.ArgumentParser(description='get_calibtated_cam_output')
+parser = argparse.ArgumentParser(description='calc_metrics')
 parser.add_argument(
     '--scene', required=True, type=str, default=None,
     help="for which scene: RealScene01, RealScene02, SimScene01, SimScene02, SimScene03",
@@ -35,11 +55,24 @@ parser.add_argument(
     '--defocus_type', type=str, default=None,
     help="which defocus type to run: gaussian, uniform"
 )
+parser.add_argument(
+    '--alpha_thresh', type=float, default=0.5,
+    help="one threshold tau that binarizes both alpha channels"
+)
+parser.add_argument(
+    '--omega', type=str, default='union', choices=['union', 'gt'],
+    help="evaluation mask Omega: union of predicted and ground-truth foregrounds, or ground truth only"
+)
+parser.add_argument(
+    '--csv_dir', type=str, default="../../DiffPhysCam_Data/NovelViewSynthesis_Output/metrics_csv/",
+    help="folder of the per-image CSV"
+)
 
 args = parser.parse_args()
 scene = args.scene
 cond = args.cond
 defocus_type = args.defocus_type
+alpha_thresh = args.alpha_thresh
 
 #### Derived parameters ####
 if (scene[:9] == "RealScene"):
@@ -57,9 +90,13 @@ else:
 if ((scene[:9] == "RealScene") and (cond in ["full", "wo_expsr"])):
     synth_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Output/{scene}_{cond}_defocus_{defocus_type}/validate/"
 elif (scene[:12] == "SimRealScene"):
-    synth_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene}/test_imgs_wo_ground/"
+    synth_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Data/{scene}/test_imgs_wo_ground_{cond}/"
 else:
     synth_imgs_dir = f"../../DiffPhysCam_Data/NovelViewSynthesis_Output/{scene}_{cond}/validate/"
+
+## configuration label, used only to name the per-image CSV
+config = f"{cond}_defocus_{defocus_type}" if ((scene[:9] == "RealScene") and (cond in ["full", "wo_expsr"])) else cond
+csv_path = os.path.join(args.csv_dir, f"{scene}_{config}.csv")
 
 ######################
 ######## MAIN ########
@@ -73,129 +110,137 @@ with open(test_json_path) as json_file:
 
 num_test_imgs = len(test_json["frames"])
 
+## Pose ID: group identical camera-to-world matrices (rounded to 1e-6), numbered by first appearance
+pose_ids = dict()
+def get_pose_id(trnsfrm):
+    key = tuple(np.round(np.asarray(trnsfrm, dtype=np.float64), 6).reshape(-1))
+    if key not in pose_ids:
+        pose_ids[key] = len(pose_ids)
+    return pose_ids[key]
 
-MSEs, PSNRs, LPIPSs, SSIMs = [], [], [], []
 
+def load_rgba(path):
+    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    assert img is not None and img.ndim == 3 and img.shape[2] == 4, f"expected an RGBA image: {path}"
+    img = cv2.cvtColor(img, cv2.COLOR_BGRA2RGBA)
+    return img.astype(float) / np.iinfo(img.dtype).max
+
+
+print(f"\nsynth_imgs_dir: {synth_imgs_dir}")
+print(f"gt_imgs_dir: {gt_imgs_dir}\n")
+
+rows = [] # per-image results
 num_skipped_imgs = 0
 for img_idx in range(num_test_imgs):
 # for img_idx in [5]: # debug
-    img_name = test_json["frames"][str(img_idx)]["img_name"]
+    frame = test_json["frames"][str(img_idx)]
+    img_name = frame["img_name"]
 
     ## Skip some images in RealScene02 that are just for defocus-blur effect visualization
     if (scene == "RealScene02" and img_name.startswith("sun_No")):
         num_skipped_imgs += 1
         print(f"[{num_skipped_imgs}] Skipped {img_name}")
         continue
-    
+
     else:
         if (scene[:12] == "SimRealScene"):
             synth_img_name = img_name
         else:
             synth_img_name = f"val_opt_{str(img_idx).zfill(6)}.png"
-        
-        synth_img = cv2.imread(os.path.join(synth_imgs_dir, synth_img_name), cv2.IMREAD_UNCHANGED)
-        if (scene[:12] == "SimRealScene"):
-            synth_img_name = img_name
-        else:
-            synth_img_name = f"val_opt_{str(img_idx).zfill(6)}.png"
-        
-        synth_img = cv2.imread(os.path.join(synth_imgs_dir, synth_img_name), cv2.IMREAD_UNCHANGED)
-        synth_img = cv2.cvtColor(synth_img, cv2.COLOR_BGRA2RGBA)
-        synth_img = synth_img.astype(float) / np.iinfo(synth_img.dtype).max
-        non_effect_px = synth_img[:, :, 3] < 0.9
-        synth_img[non_effect_px, 0 : 3] = 0.
-        
-        gt_img = cv2.imread(os.path.join(gt_imgs_dir, img_name), cv2.IMREAD_UNCHANGED)
-        gt_img = cv2.cvtColor(gt_img, cv2.COLOR_BGRA2RGBA)
-        gt_img = gt_img.astype(float) / np.iinfo(gt_img.dtype).max
-        non_effect_px = gt_img[:, :, 3] < 0.9
-        gt_img[non_effect_px, 0 : 3] = 0.
-        
-        
-        ### calculate PSNR
-        num_effect_pxs = max(np.sum(synth_img[:, :, 3] > 0.99), np.sum(gt_img[:, :, 3] > 0.99))
-        mse = np.sum((synth_img - gt_img)**2) / num_effect_pxs
+
+        synth_img = load_rgba(os.path.join(synth_imgs_dir, synth_img_name))
+        gt_img = load_rgba(os.path.join(gt_imgs_dir, img_name))
+        assert synth_img.shape == gt_img.shape, f"image sizes differ: {synth_img_name} vs {img_name}"
+
+        ### Calculate PSNR (Eq. 11): one mask Omega, RGB only, divided by 3 |Omega|
+        synth_fg = synth_img[:, :, 3] >= alpha_thresh
+        gt_fg = gt_img[:, :, 3] >= alpha_thresh
+        omega = (synth_fg | gt_fg) if (args.omega == 'union') else gt_fg
+        num_omega = int(np.sum(omega))
+
+        synth_rgb = np.where(omega[:, :, np.newaxis], synth_img[:, :, 0 : 3], 0.)
+        gt_rgb = np.where(omega[:, :, np.newaxis], gt_img[:, :, 0 : 3], 0.)
+
+        mse = np.sum((synth_rgb - gt_rgb)**2) / (3 * num_omega)
         if (mse == 0.):
             psnr_value = np.inf
         else:
             psnr_value = -10. * np.log10(mse)
-        
-        MSEs.append(mse)
-        PSNRs.append(psnr_value)
-        
+
+        ### images for SSIM and LPIPS: full frame, the same Omega-masked RGB images as PSNR
+        synth_sl, gt_sl = synth_rgb, gt_rgb
+
         ### calculate SSIM
-        ssim_value = ssim(synth_img[:, :, 0 : 3], gt_img[:, :, 0 : 3], channel_axis=2, data_range=1.0)
-        SSIMs.append(ssim_value)
-        
+        ssim_value = ssim(synth_sl, gt_sl, channel_axis=2, data_range=1.0)
+
         ### calculate LPIPS
         lpips_value = LPIPS_loss_fn_vgg(
-            torch.Tensor((synth_img[:, :, 0 : 3] * 2 - 1.0)[:, :, :, np.newaxis].transpose((3, 2, 0, 1))).cuda(),
-            torch.Tensor((gt_img[:, :, 0 : 3] * 2 - 1.0)[:, :, :, np.newaxis].transpose((3, 2, 0, 1))).cuda()
+            torch.Tensor((synth_sl * 2 - 1.0)[:, :, :, np.newaxis].transpose((3, 2, 0, 1))).cuda(),
+            torch.Tensor((gt_sl * 2 - 1.0)[:, :, :, np.newaxis].transpose((3, 2, 0, 1))).cuda()
         ).item()
-        LPIPSs.append(lpips_value)
-        
+
+        rows.append({
+            "scene": scene, "configuration": config, "img_idx": img_idx, "img_name": img_name,
+            "pose_id": get_pose_id(frame["trnsfrm"]), "num_omega_px": num_omega,
+            "MSE": mse, "PSNR": psnr_value, "SSIM": ssim_value, "LPIPS": lpips_value,
+        })
+
         ### Print log ###
         if ((img_idx + 1) % 100 == 0):
             print(f"Img [{img_idx + 1}/{num_test_imgs}] addressed")
+            
     
-def mean_ci_95(values):
+def t_ci_95(values):
     """
-    Two-sided 95-percent Student-t CI of the per-image arithmetic mean. Images are assumed to be independent observations for this interval.
-    Non-finite values are not silently discarded.
+    Two-sided 95-percent Student-t CI of the arithmetic mean of `values`, which are treated as independent.
 
-    Parameters
-    ----------
-    values : array-like
-        Values to compute the mean and CI for.
-
-    Returns
-    -------
-    mean : float
-        Arithmetic mean of the values.
-    half_width : float
-        Half-width of the 95-percent Student-t CI.
-    lower : float
-        Lower bound of the 95-percent Student-t CI.
-    upper : float
-        Upper bound of the 95-percent Student-t CI.
-    n : int
-        Number of observations.
-    sample_std : float
-        Sample standard deviation of the values.
+    Returns mean, half_width, n. half_width is NaN when n < 2 or a value is not finite.
     """
-    
     data = np.asarray(values, dtype=np.float64)
     num_data = data.size
-
     if num_data == 0:
-        return (np.nan,) * 4 + (0, np.nan)
-
+        return np.nan, np.nan, 0
     mean = float(np.mean(data))
     if num_data < 2 or not np.all(np.isfinite(data)):
-        return mean, np.nan, np.nan, np.nan, num_data, np.nan
-
-    sample_std = float(np.std(data, ddof=1))
-    half_width = float(stats.t.ppf(0.975, df=num_data - 1) * sample_std / np.sqrt(num_data))
-    
-    return mean, half_width, mean - half_width, mean + half_width, num_data, sample_std
+        return mean, np.nan, num_data
+    half_width = float(stats.t.ppf(0.975, df=num_data - 1) * np.std(data, ddof=1) / np.sqrt(num_data))
+    return mean, half_width, num_data
 
 
-def print_metric_summary(name, values, precision=6):
-    mean, half_width, lower, upper, num_data, sample_std = mean_ci_95(values)
+def pose_means(values, poses):
+    """Average `values` within each camera pose."""
+    values = np.asarray(values, dtype=np.float64)
+    poses = np.asarray(poses)
+    return np.array([np.mean(values[poses == p]) for p in np.unique(poses)])
+
+
+def print_metric_summary(name, values, poses, precision=6):
     fmt = f".{precision}f"
-    print(f"{name}: {mean:{fmt}}")
-    # print(f"  n = {num_data}, sample STD = {sample_std:{fmt}}")
-    # print(f"  95% CI = [{lower:{fmt}}, {upper:{fmt}}]")
-    print(
-        f"  95% CI half-width = {half_width:{fmt}} "
-        # f"(full width = {2 * half_width:{fmt}})"
-    )
-    if num_data < 2 or not np.all(np.isfinite(values)):
-        print("  WARNING: CI unavailable (fewer than 2 observations or non-finite values).")
+    mean, half_width, num_data = t_ci_95(values)
+    pose_mean, pose_half_width, num_poses = t_ci_95(pose_means(values, poses))
+    print(f"{name}: {mean:{fmt}}  (mean of per-image values, n = {num_data} images)")
+    print(f"  95% CI half-width, images independent: {half_width:{fmt}} (df = {num_data - 1})")
+    print(f"  95% CI half-width, pose-clustered:     {pose_half_width:{fmt}} (df = {num_poses - 1}, P = {num_poses} poses; "
+          f"mean of pose means = {pose_mean:{fmt}})")
+    if not np.all(np.isfinite(values)):
+        print("  WARNING: CI unavailable (non-finite values).")
 
 
-# print_metric_summary("MSE", MSEs, precision=3)
-print_metric_summary("PSNR", PSNRs, precision=3)
-print_metric_summary("SSIM", SSIMs, precision=3)
-print_metric_summary("LPIPS", LPIPSs, precision=4)
+## Write the per-image CSV
+os.makedirs(args.csv_dir, exist_ok=True)
+with open(csv_path, 'w', newline='') as csv_file:
+    writer = csv.DictWriter(csv_file, fieldnames=list(rows[0].keys()))
+    writer.writeheader()
+    writer.writerows(rows)
+
+poses = [row["pose_id"] for row in rows]
+print()
+print(f"scene: {scene}, configuration: {config}, images: {len(rows)}, skipped: {num_skipped_imgs}, poses: {len(set(poses))}")
+print(f"synth: {os.path.abspath(synth_imgs_dir)}")
+print(f"mask Omega (PSNR, SSIM, LPIPS): {args.omega}, alpha threshold = {alpha_thresh}")
+print(f"per-image CSV: {os.path.abspath(csv_path)}")
+print()
+print_metric_summary("PSNR", [row["PSNR"] for row in rows], poses, precision=3)
+print_metric_summary("SSIM", [row["SSIM"] for row in rows], poses, precision=3)
+print_metric_summary("LPIPS", [row["LPIPS"] for row in rows], poses, precision=4)
 print()
